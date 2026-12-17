@@ -411,6 +411,17 @@ let USERS = [];         // perfiles (Admin: todos; demás roles: lista de distri
 let DISPO = {};         // {fecha: {hora: recId}} horas ocupadas visibles para todos
 let ME = null;
 let channel = null, dispoTimer = null;
+let RESTR = {};         // {fecha: [{id, desde, hasta, motivo}]}  desde/hasta null = todo el día
+async function cargarRestr(){
+  const {data,error}=await sb.from('restricciones').select('*').order('fecha').order('desde');
+  if(error){ console.warn(error); return; }
+  RESTR={}; (data||[]).forEach(r=>{ (RESTR[r.fecha]=RESTR[r.fecha]||[]).push(r); });
+  if(FORM && FORM._host && document.getElementById('calRoot')) drawCal();
+  if(ME && INT.tab==='restr') render();
+}
+function restrDe(fecha, hora){ return (RESTR[fecha]||[]).find(r=>!r.desde || (hora>=r.desde && hora<=r.hasta)); }
+function diaBloqueado(fecha){ return (RESTR[fecha]||[]).some(r=>!r.desde); }
+function slotsBloqueados(fecha){ return slotsFor(fecha).filter(h=>!!restrDe(fecha,h)); }
 
 /* columnas de la tabla ↔ campos del formulario */
 const COLS = {distUid:'dist_uid', saldoMonto:'saldo_monto', creadoPor:'creado_por', aceptadoPor:'aceptado_por', cerradoPor:'cerrado_por'};
@@ -445,13 +456,14 @@ function refrescar(){ clearTimeout(refreshT); refreshT=setTimeout(async()=>{ awa
 function stopSubs(){ if(channel){ sb.removeChannel(channel); channel=null; } clearInterval(dispoTimer); }
 async function startSubs(){
   stopSubs();
-  await cargarUsuarios(); await cargarDispo(); await cargarRecs();
+  await cargarUsuarios(); await cargarRestr(); await cargarDispo(); await cargarRecs();
   channel=sb.channel('portal')
     .on('postgres_changes',{event:'*',schema:'public',table:'recolecciones'},()=>refrescar())
+    .on('postgres_changes',{event:'*',schema:'public',table:'restricciones'},()=>cargarRestr())
     .on('postgres_changes',{event:'*',schema:'public',table:'perfiles'},async()=>{ await cargarUsuarios(); if(ME&&gestionaUsuarios()&&INT.tab==='users') render(); })
     .subscribe();
   // Los distribuidores no reciben cambios de recolecciones ajenas: refrescan disponibilidad periódicamente
-  dispoTimer=setInterval(cargarDispo, 30000);
+  dispoTimer=setInterval(()=>{ cargarDispo(); cargarRestr(); }, 30000);
 }
 /* ---- escritura ---- */
 async function saveRec(id, data, prev){
@@ -480,7 +492,7 @@ async function abrirArchivo(path){
 }
 async function nextFolio(){ const {data,error}=await sb.rpc('siguiente_folio'); if(error||!data) throw (error||new Error('Sin permiso para generar folio')); return data; }
 function errMsg(e){ console.error(e); const m=(e&&(e.message||e.error_description))||String(e);
-  if(/recolección\(es\) ligadas|propio usuario|no encontrado|al menos 6/i.test(m)) return m;
+  if(/recolección\(es\) ligadas|propio usuario|no encontrado|al menos 6|restricci/i.test(m)) return m;
   if(/row-level security|permission|Sin permiso|no puede/i.test(m)) return 'Sin permiso: '+m.replace(/^.*?(Sin permiso|SAC|Almacén|Solo|No puedes|Indica|Para)/,'$1');
   if(/Bucket not found|storage/i.test(m)) return 'No se pudo subir el archivo. Revisa el bucket "documentos" y sus políticas.';
   if(/Failed to fetch|NetworkError/i.test(m)) return 'Sin conexión. Revisa tu internet.';
@@ -594,11 +606,11 @@ function renderInterno(main){
       <button type="button" class="${INT.tab==='cal'?'on':''}" onclick="INT.tab='cal';render()">Calendario</button>
       <button type="button" class="${INT.tab==='list'?'on':''}" onclick="INT.tab='list';render()">Listado a detalle</button>
       ${['ADMIN','SAC','AUXSAC'].includes(ME.role)?`<button type="button" style="margin-left:auto;border:none;color:var(--navy-deep)" onclick="openNew()">+ Nueva recolección</button>`:''}
-      ${gestionaUsuarios()?`<button type="button" class="${INT.tab==='users'?'on':''}" onclick="INT.tab='users';render()">Usuarios</button><button type="button" class="${INT.tab==='storage'?'on':''}" onclick="INT.tab='storage';render()">Almacenamiento y respaldo</button>`:''}
+      ${gestionaUsuarios()?`<button type="button" class="${INT.tab==='users'?'on':''}" onclick="INT.tab='users';render()">Usuarios</button><button type="button" class="${INT.tab==='storage'?'on':''}" onclick="INT.tab='storage';render()">Almacenamiento y respaldo</button><button type="button" class="${INT.tab==='restr'?'on':''}" onclick="INT.tab='restr';render()">Restricciones</button>`:''}
     </div>
     <div id="intBody"></div>`;
   const body=document.getElementById('intBody');
-  if(INT.tab==='cal') renderIntCal(body); else if(INT.tab==='users') renderUsers(body); else if(INT.tab==='storage') renderStorage(body); else renderIntList(body);
+  if(INT.tab==='cal') renderIntCal(body); else if(INT.tab==='users') renderUsers(body); else if(INT.tab==='storage') renderStorage(body); else if(INT.tab==='restr') renderRestr(body); else renderIntList(body);
 }
 /* ---- Usuarios (solo Admin) ---- */
 function renderUsers(host){
@@ -675,7 +687,7 @@ async function cambiarPassword(){
 function colorDia(s, dt){
   if(dt.getDay()===0||dt.getDay()===6) return '';
   const list=recsOf(s); const act=list.filter(r=>ACTIVOS.includes(r.estado));
-  if(act.length>=CUPO_DIARIO) return 'rojo';
+  if(diaBloqueado(s) || act.length>=CUPO_DIARIO) return 'rojo';
   if(act.some(r=>r.estado==='Pendiente')) return 'amarillo';
   return 'verde';
 }
@@ -719,7 +731,7 @@ function drawIntCal(){
     const col=dt<today?'past':colorDia(s,dt);
     const finde=esFinDeSemana(dt);
     g+=`<button type="button" class="mcell ${col} ${finde?'finde':''} ${s===tIso?'today':''} ${s===INT.sel?'sel':''}" ${finde?'disabled title="Sin recolección en fin de semana"':''} onclick="intPick('${s}')">
-      <span class="d">${d}</span>${list.length?`<span class="c"><b>${list.length}</b> recol.${pend?` · ${pend} pend.`:''}</span>`:''}</button>`;
+      <span class="d">${d}</span>${list.length?`<span class="c"><b>${list.length}</b> recol.${pend?` · ${pend} pend.`:''}</span>`:''}${(RESTR[s]||[]).length?`<span class="c" style="color:#8a2318">⛔ ${diaBloqueado(s)?'día cerrado':'horario limitado'}</span>`:''}</button>`;
   }
   document.getElementById('intGrid').innerHTML=g;
   const sd=fromIso(INT.sel);
@@ -969,6 +981,61 @@ async function depurarMes(mes){
   prog(''); await cargarRecs(); toast(`Depuración terminada: ${borrados} documento(s) liberados${errores?`, ${errores} con error`:''}`);
 }
 
+/* ================= RESTRICCIONES DE FECHA Y HORARIO ================= */
+let RF={desde:'', hasta:'', tipo:'rango', hDesde:'11:45', hHasta:'16:15', motivo:''};
+function renderRestr(host){
+  const hoy=iso(new Date()); const horas=slotsFor(hoy);
+  const lista=Object.keys(RESTR).sort().filter(f=>f>=hoy).flatMap(f=>RESTR[f]);
+  const pasadas=Object.keys(RESTR).filter(f=>f<hoy).reduce((a,f)=>a+RESTR[f].length,0);
+  const mesTxt=f=>{ const d=fromIso(f); return `${DIAS[d.getDay()]} ${d.getDate()} de ${MESES[d.getMonth()]} ${d.getFullYear()}`; };
+  if(!RF.desde){ const m=fromIso(hoy); m.setDate(m.getDate()+1); RF.desde=iso(m); RF.hasta=iso(m); }
+  host.innerHTML=`<div class="layout">
+    <div class="card">
+      <h3 style="margin:0 0 4px;color:var(--navy)">Restricciones vigentes</h3>
+      <p class="section-sub">Los horarios restringidos aparecen como "No disponible" para todos los usuarios y el sistema no permite agendar en ellos. Las recolecciones ya programadas no se modifican.</p>
+      ${lista.length?`<div class="tbl-wrap"><table><thead><tr><th>Fecha</th><th>Bloqueo</th><th>Motivo</th><th>Afecta</th><th></th></tr></thead><tbody>
+        ${lista.map(r=>{ const n=DB.filter(x=>x.fecha===r.fecha && ACTIVOS.includes(x.estado) && (!r.desde || (x.hora>=r.desde && x.hora<=r.hasta))).length;
+          return `<tr><td><b>${esc(mesTxt(r.fecha))}</b></td><td>${r.desde?`${fmt12(r.desde)} a ${fmt12(r.hasta)}`:'<span class="st Cancelado">Todo el día</span>'}</td><td>${esc(r.motivo||'')}</td>
+          <td>${n?`<span class="st Pendiente">${n} ya agendada(s)</span>`:'<span style="color:var(--ink-soft)">—</span>'}</td>
+          <td><button class="btn ghost small" style="border-color:var(--danger);color:var(--danger)" onclick="borrarRestr('${r.id}')">Quitar</button></td></tr>`; }).join('')}
+      </tbody></table></div>`:`<div class="empty">No hay restricciones próximas. El calendario funciona con el horario normal (lunes a viernes, 8:00 AM a 4:15 PM).</div>`}
+      ${pasadas?`<p class="hint" style="font-size:12px;color:var(--ink-soft);margin:10px 0 0">${pasadas} restricción(es) de fechas pasadas se conservan en el historial y ya no afectan.</p>`:''}
+    </div>
+    <aside class="side"><div class="card">
+      <h3>Nueva restricción</h3>
+      <div class="grid-2">
+        <div class="field"><label>Desde (fecha) <span class="req">*</span></label><input type="date" value="${RF.desde}" min="${hoy}" oninput="RF.desde=this.value;if(RF.hasta<RF.desde)RF.hasta=RF.desde"></div>
+        <div class="field"><label>Hasta (fecha)</label><input type="date" value="${RF.hasta}" min="${hoy}" oninput="RF.hasta=this.value"></div>
+      </div>
+      <div class="field"><label>Qué bloquear <span class="req">*</span></label>
+        <select onchange="RF.tipo=this.value;renderRestr(document.getElementById('intBody'))"><option value="rango" ${RF.tipo==='rango'?'selected':''}>Un rango de horas</option><option value="dia" ${RF.tipo==='dia'?'selected':''}>Todo el día</option></select></div>
+      ${RF.tipo==='rango'?`<div class="grid-2">
+        <div class="field"><label>Bloquear desde</label><select onchange="RF.hDesde=this.value">${horas.map(h=>`<option value="${h}" ${h===RF.hDesde?'selected':''}>${fmt12(h)}</option>`).join('')}</select></div>
+        <div class="field"><label>Hasta</label><select onchange="RF.hHasta=this.value">${horas.map(h=>`<option value="${h}" ${h===RF.hHasta?'selected':''}>${fmt12(h)}</option>`).join('')}</select></div>
+      </div>
+      <p class="hint" style="font-size:12px;color:var(--ink-soft);margin:-4px 0 12px">Ejemplo: para que el último horario disponible sea 11:30 AM, bloquea de 11:45 AM a 4:15 PM.</p>`:''}
+      <div class="field"><label>Motivo <span style="color:var(--ink-soft);font-weight:500">(se muestra a los usuarios)</span></label><input value="${esc(RF.motivo)}" placeholder="Ej. Inventario, día festivo, capacitación" oninput="RF.motivo=this.value"></div>
+      <div class="btn-row"><button class="btn" onclick="guardarRestr()">Guardar restricción</button></div>
+    </div></aside></div>`;
+}
+async function guardarRestr(){
+  if(!RF.desde){ toast('Indica la fecha.'); return; }
+  const d1=fromIso(RF.desde), d2=fromIso(RF.hasta||RF.desde); if(d2<d1){ toast('La fecha final no puede ser anterior a la inicial.'); return; }
+  if(RF.tipo==='rango' && RF.hDesde>RF.hHasta){ toast('La hora final debe ser mayor o igual a la inicial.'); return; }
+  const filas=[]; for(const d=new Date(d1); d<=d2; d.setDate(d.getDate()+1)){ if(esFinDeSemana(d)) continue;
+    filas.push({fecha:iso(d), desde:RF.tipo==='rango'?RF.hDesde:null, hasta:RF.tipo==='rango'?RF.hHasta:null, motivo:RF.motivo.trim()}); }
+  if(!filas.length){ toast('El rango solo incluye fines de semana (ya están bloqueados).'); return; }
+  const afect=DB.filter(x=>ACTIVOS.includes(x.estado) && filas.some(f=>f.fecha===x.fecha && (!f.desde || (x.hora>=f.desde && x.hora<=f.hasta)))).length;
+  if(afect && !confirm(`Ya hay ${afect} recolección(es) agendadas dentro de ese horario. La restricción no las cancela, pero conviene avisar al distribuidor. ¿Continuar?`)) return;
+  try{ const {error}=await sb.from('restricciones').insert(filas); if(error) throw error; toast(`Restricción guardada (${filas.length} día(s))`); RF.motivo=''; await cargarRestr(); render(); }
+  catch(e){ toast(errMsg(e)); }
+}
+async function borrarRestr(id){
+  if(!confirm('¿Quitar esta restricción? Los horarios volverán a estar disponibles.')) return;
+  try{ const {error}=await sb.from('restricciones').delete().eq('id',id); if(error) throw error; toast('Restricción eliminada'); await cargarRestr(); render(); }
+  catch(e){ toast(errMsg(e)); }
+}
+
 /* ================= FORMULARIO ================= */
 let FORM = null; // estado del formulario activo
 function blank(){ const t=new Date(); const f0=primerDiaDisponible(); const d0=fromIso(f0); return {dist: ME.role==='DIST'?ME.name:'', distUid: ME.role==='DIST'?ME.uid:'', paq:'', guia:'', fecha:f0, hora:'', estado:'Pendiente', comentarios:'', saldo:'', saldoMonto:'', detalles:[], entrega:'', recibe:'', remision:null, proyectos:[{linea:'',exp:'',int:'',obra:''}], archivos:[], cal:{y:d0.getFullYear(), m:d0.getMonth()}}; }
@@ -1091,7 +1158,7 @@ function takenSlots(dateIso){
   const h=DISPO[dateIso]||{}; const local=DB.filter(r=>r.fecha===dateIso && ACTIVOS.includes(r.estado) && r.id!==myId).map(r=>r.hora);
   return [...new Set([...Object.keys(h).filter(k=>h[k]!==myId), ...local])];
 }
-function isFull(dateIso){ const n=takenSlots(dateIso).length; return n>=CUPO_DIARIO || n>=slotsFor(dateIso).length; }
+function isFull(dateIso){ if(diaBloqueado(dateIso)) return true; const n=new Set([...takenSlots(dateIso), ...slotsBloqueados(dateIso)]).size; return takenSlots(dateIso).length>=CUPO_DIARIO || n>=slotsFor(dateIso).length; }
 // Reglas de fecha: solo lunes a viernes y a partir de MAÑANA (nunca el mismo día)
 function hoy0(){ const t=new Date(); t.setHours(0,0,0,0); return t; }
 function esFinDeSemana(d){ return d.getDay()===0 || d.getDay()===6; }
@@ -1127,11 +1194,12 @@ function drawCal(){
     <div>
       <div class="slots-head"><h4>${DIAS[selD.getDay()]}, ${MESES[selD.getMonth()]} ${selD.getDate()}</h4>
         <div class="nav"><button type="button" onclick="stepDay(-1)" aria-label="Día anterior"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button><button type="button" onclick="stepDay(1)" aria-label="Día siguiente"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button></div></div>
-      ${selOk? `<div class="slots">${slots.map(s=>`<button type="button" class="slot ${s===f.hora?'sel':''}" ${taken.includes(s)?'disabled':''} title="${taken.includes(s)?'Horario no disponible':''}" onclick="FORM.hora='${s}';drawCal()">${fmt12(s)}</button>`).join('')}</div>`
-             : selFull ? `<div class="empty" style="color:#8a2318"><b>Día no disponible.</b> Elige otro día.</div>`
+      ${selOk? `<div class="slots">${slots.map(s=>{ const rb=restrDe(f.fecha,s); const dis=taken.includes(s)||!!rb; return `<button type="button" class="slot ${s===f.hora?'sel':''}" ${dis?'disabled':''} title="${rb?esc('No disponible'+(rb.motivo?' · '+rb.motivo:'')):taken.includes(s)?'Horario no disponible':''}" onclick="FORM.hora='${s}';drawCal()">${fmt12(s)}</button>`; }).join('')}</div>`
+             : selFull ? `<div class="empty" style="color:#8a2318"><b>Día no disponible${(RESTR[f.fecha]||[]).find(r=>!r.desde&&r.motivo)?' · '+esc((RESTR[f.fecha]||[]).find(r=>!r.desde).motivo):''}.</b> Elige otro día.</div>`
              : esFinDeSemana(selD) ? `<div class="empty">Sin horarios: los sábados y domingos no hay recolección. Elige un día hábil (lunes a viernes).</div>`
              : selD<=hoy0() ? `<div class="empty"><b>No se puede programar para el mismo día.</b> Las recolecciones se agendan a partir de mañana; el primer día disponible es ${esc(fmtDMY(primerDiaDisponible()))}. <button type="button" class="btn ghost small" onclick="pickDate('${primerDiaDisponible()}');FORM.cal={y:fromIso(FORM.fecha).getFullYear(),m:fromIso(FORM.fecha).getMonth()};drawCal()">Ir al primer día disponible</button></div>`
              : `<div class="empty">Sin horarios disponibles este día.</div>`}
+      ${(RESTR[f.fecha]||[]).filter(r=>r.desde).length?`<div class="notice" style="margin:10px 0 0;border-style:solid;border-color:#e2b94a;background:#fbe8a6;color:#5a3d00">⏰ Este día solo hay recolección fuera de: ${(RESTR[f.fecha]||[]).filter(r=>r.desde).map(r=>`${fmt12(r.desde)} a ${fmt12(r.hasta)}${r.motivo?' ('+esc(r.motivo)+')':''}`).join(', ')}</div>`:''}
       <div class="legend"><span class="l-av">Disponible</span><span class="l-full">No disponible</span><span class="l-sel">Seleccionado</span></div>
       <div class="tz"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span>America/Mexico_City (<span id="clock"></span>)</span> 🔒</div>
     </div>`;
@@ -1156,6 +1224,7 @@ function validate(fechaCambio=true){
     if(fromIso(f.fecha)<=hoy0()) return 'No se puede programar para el mismo día. Elige a partir de mañana.';
     if(isFull(f.fecha)) return 'Ese día ya está lleno. Elige otro.';
     if(takenSlots(f.fecha).includes(f.hora)) return 'Ese horario ya fue tomado por otro distribuidor. Elige otro.';
+    if(restrDe(f.fecha,f.hora)) return 'Ese horario no está disponible por una restricción. Elige otro.';
   }
   return null;
 }
